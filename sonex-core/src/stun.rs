@@ -49,32 +49,53 @@ pub fn discover_public_addr(
     timeout: Duration,
 ) -> Result<SocketAddr> {
     let is_ipv4_socket = socket.local_addr()?.is_ipv4();
-    let target = stun_server
+    let targets: Vec<SocketAddr> = stun_server
         .to_socket_addrs()?
-        .find(|addr| addr.is_ipv4() == is_ipv4_socket)
-        .ok_or_else(|| {
-            SonexError::Stun(format!(
-                "no matching IPv{} address for STUN server: {stun_server}",
-                if is_ipv4_socket { 4 } else { 6 }
-            ))
-        })?;
-
-    let tx_id = generate_transaction_id();
-    let req = build_binding_request(&tx_id);
+        .filter(|addr| addr.is_ipv4() == is_ipv4_socket)
+        .collect();
+    if targets.is_empty() {
+        return Err(SonexError::Stun(format!(
+            "no matching IPv{} address for STUN server: {stun_server}",
+            if is_ipv4_socket { 4 } else { 6 }
+        )));
+    }
 
     let prev_timeout = socket.read_timeout()?;
     socket.set_read_timeout(Some(timeout))?;
 
-    let result = (|| {
-        socket.send_to(&req, target)?;
-        let mut buf = [0u8; 512];
-        let (len, _) = socket.recv_from(&mut buf)?;
-        parse_binding_response(&buf[..len], &tx_id)
-    })();
+    let mut last_err = None;
+    for target in targets {
+        let tx_id = generate_transaction_id();
+        let req = build_binding_request(&tx_id);
+        let deadline = std::time::Instant::now() + timeout;
+        let attempt = (|| {
+            socket.send_to(&req, target)?;
+            let mut buf = [0u8; 512];
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(SonexError::Stun("STUN request timed out".into()));
+                }
+                let _ = socket.set_read_timeout(Some(remaining));
+                let (len, _) = socket.recv_from(&mut buf)?;
+                // Ignore stale responses from previous STUN attempts or other peers.
+                if len >= 20 && &buf[8..20] != &tx_id {
+                    continue;
+                }
+                return parse_binding_response(&buf[..len], &tx_id);
+            }
+        })();
+        match attempt {
+            Ok(addr) => {
+                let _ = socket.set_read_timeout(prev_timeout);
+                return Ok(addr);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
 
-    // Restore previous socket timeout regardless of outcome.
     let _ = socket.set_read_timeout(prev_timeout);
-    result
+    Err(last_err.unwrap_or_else(|| SonexError::Stun("STUN request failed".into())))
 }
 
 /// Try a list of STUN servers in order and return the first successful public address.

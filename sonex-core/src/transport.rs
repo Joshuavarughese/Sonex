@@ -89,14 +89,59 @@ impl UdpTransport {
     }
 
     /// Probe NAT behavior (Cone vs Symmetric + port stride) using Google STUN
-    /// and Cloudflare STUN on the primary socket.
+    /// and Cloudflare STUN on the primary socket, falling back to IPv6 STUN if
+    /// IPv4 STUN is unreachable.
     pub fn probe_nat(&self, timeout: Duration) -> Result<NatReport> {
-        stun::probe_nat(
-            &self.socket,
-            "stun.l.google.com:19302",
-            "stun.cloudflare.com:3478",
-            timeout,
-        )
+        match stun::discover_public_addr_any(&self.socket, stun::DEFAULT_STUN_SERVERS, timeout) {
+            Ok((primary_addr, primary_server)) => {
+                let secondary_target = stun::DEFAULT_STUN_SERVERS
+                    .iter()
+                    .rev()
+                    .find(|&&s| s != primary_server)
+                    .copied()
+                    .unwrap_or("stun.cloudflare.com:3478");
+                match stun::discover_public_addr(&self.socket, secondary_target, timeout) {
+                    Ok(secondary_addr) => {
+                        let nat_kind = if primary_addr.port() == secondary_addr.port() {
+                            stun::NatKind::Cone
+                        } else {
+                            stun::NatKind::Symmetric {
+                                stride: secondary_addr.port() as i32 - primary_addr.port() as i32,
+                            }
+                        };
+                        Ok(NatReport {
+                            primary_addr,
+                            primary_server,
+                            secondary_addr: Some(secondary_addr),
+                            secondary_server: Some(secondary_target.to_string()),
+                            nat_kind,
+                        })
+                    }
+                    Err(_) => Ok(NatReport {
+                        primary_addr,
+                        primary_server,
+                        secondary_addr: None,
+                        secondary_server: None,
+                        nat_kind: stun::NatKind::Unknown,
+                    }),
+                }
+            }
+            Err(v4_err) => {
+                if let Ok((v6_addr, v6_srv)) =
+                    self.discover_ipv6_addr(stun::DEFAULT_STUN_SERVERS, timeout)
+                {
+                    Ok(NatReport {
+                        primary_addr: v6_addr,
+                        primary_server: v6_srv,
+                        secondary_addr: None,
+                        secondary_server: None,
+                        nat_kind: stun::NatKind::Cone,
+                    })
+                } else {
+                    Err(v4_err)
+                }
+            }
+        }
     }
 
     /// Send UDP hole-punch probe packets to `peer`.

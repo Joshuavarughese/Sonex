@@ -7,6 +7,34 @@ use sonex_core::audio;
 use sonex_core::stun::{NatKind, DEFAULT_STUN_SERVERS};
 use sonex_core::{EngineConfig, SonexEngine, StreamDirection};
 
+#[cfg(target_os = "android")]
+mod android_jni {
+    use jni::objects::{JClass, JObject};
+    use jni::JNIEnv;
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_jvlabs_sonex_MainActivity_initNativeAudio(
+        env: JNIEnv,
+        _class: JClass,
+        context: JObject,
+    ) {
+        INIT.call_once(|| {
+            if let (Ok(vm), Ok(global)) = (env.get_java_vm(), env.new_global_ref(context)) {
+                let vm_ptr = vm.get_java_vm_pointer().cast();
+                let ctx_ptr = global.as_raw().cast();
+                // Keep global ref alive for the process lifetime so ndk-context remains valid.
+                std::mem::forget(global);
+                unsafe {
+                    ndk_context::initialize_android_context(vm_ptr, ctx_ptr);
+                }
+            }
+        });
+    }
+}
+
 /// Opaque handle passed across the C ABI (for Dart/Flutter `dart:ffi`).
 pub struct SonexHandle {
     engine: SonexEngine,
@@ -270,7 +298,10 @@ pub extern "C" fn sonex_probe_nat(
             };
             write_c_str(&format!("{kind_str}|{}", report.primary_addr), out_buf, buf_len)
         }
-        Err(_) => -4,
+        Err(e) => {
+            let _ = write_c_str(&format!("err|{e}"), out_buf, buf_len);
+            -4
+        }
     }
 }
 
@@ -323,9 +354,10 @@ pub extern "C" fn sonex_start(handle: *mut SonexHandle) -> i32 {
     let Some(h) = (unsafe { handle.as_mut() }) else {
         return -1;
     };
-    match h.engine.start() {
-        Ok(()) => 0,
-        Err(_) => -2,
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.engine.start())) {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => -2,
+        Err(_) => -3,
     }
 }
 
@@ -428,6 +460,24 @@ pub extern "C" fn sonex_list_devices(
             write_c_str(&joined, out_buf, buf_len)
         }
         Err(_) => -4,
+    }
+}
+
+/// Play a short 440 Hz test tone on the selected output device (`-1` = default).
+#[no_mangle]
+pub extern "C" fn sonex_test_output_tone(
+    output_id: i32,
+    output_name: *const c_char,
+    duration_ms: u32,
+) -> i32 {
+    let id = if output_id >= 0 { Some(output_id) } else { None };
+    let name = parse_c_str(output_name);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        audio::play_test_tone(id, name, duration_ms)
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => -2,
+        Err(_) => -3,
     }
 }
 

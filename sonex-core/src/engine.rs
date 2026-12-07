@@ -370,6 +370,10 @@ impl SonexEngine {
         let muted_flag = Arc::clone(&self.muted);
         let in_gain = Arc::clone(&self.input_gain);
         let stats_cb = Arc::clone(&self.stats);
+        let mut resampler_f32 = audio::StatefulResampler::new(hw_rate, hw_ch, target_rate, target_ch);
+        let mut resampler_i16 = audio::StatefulResampler::new(hw_rate, hw_ch, target_rate, target_ch);
+        let mut scratch_f32 = Vec::with_capacity(samples_per_frame * 2);
+        let mut scratch_i16 = Vec::with_capacity(samples_per_frame * 2);
 
         let err_fn = |err| warn!("audio input stream error: {err}");
         let stream = match hw_fmt {
@@ -388,10 +392,8 @@ impl SonexEngine {
                         .store(peak.to_bits(), Ordering::Relaxed);
                     push_resampled_input(
                         data,
-                        hw_rate,
-                        hw_ch,
-                        target_rate,
-                        target_ch,
+                        &mut resampler_f32,
+                        &mut scratch_f32,
                         muted,
                         gain,
                         &mut prod,
@@ -419,10 +421,8 @@ impl SonexEngine {
                         .store(peak.to_bits(), Ordering::Relaxed);
                     push_resampled_input(
                         &tmp,
-                        hw_rate,
-                        hw_ch,
-                        target_rate,
-                        target_ch,
+                        &mut resampler_i16,
+                        &mut scratch_i16,
                         muted,
                         gain,
                         &mut prod,
@@ -534,6 +534,59 @@ impl SonexEngine {
             .map_err(SonexError::Network)?;
 
         self.workers.push(handle);
+
+        // In SendOnly mode, `start_receiver` does not run; spawn a lightweight
+        // control receiver so Ping/Pong RTT and Punch acks still work both ways.
+        if self.config.direction == StreamDirection::SendOnly {
+            let running_ctrl = Arc::clone(&self.running);
+            let transport_ctrl = self.transport.clone();
+            let stats_ctrl = Arc::clone(&self.stats);
+            let start_ctrl = self.start_instant;
+            let ctrl_handle = thread::Builder::new()
+                .name("sonex-udp-ctrl-rx".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 512];
+                    let mut wire = Vec::with_capacity(64);
+                    while running_ctrl.load(Ordering::Relaxed) {
+                        match transport_ctrl.recv_packet(&mut buf) {
+                            Ok((pkt, from)) => match pkt.header.kind {
+                                PacketKind::Ping => {
+                                    let pong = AudioPacket::control(
+                                        PacketKind::Pong,
+                                        pkt.header.sequence,
+                                        pkt.header.timestamp_ms,
+                                    );
+                                    let _ = transport_ctrl.send_packet(&pong, from, &mut wire);
+                                }
+                                PacketKind::Pong => {
+                                    let now_ms = start_ctrl.elapsed().as_millis() as u64;
+                                    let rtt =
+                                        now_ms.saturating_sub(pkt.header.timestamp_ms) as f32;
+                                    let prev = f32::from_bits(
+                                        stats_ctrl.ping_ms_bits.load(Ordering::Relaxed),
+                                    );
+                                    let smoothed = if prev < 0.0 {
+                                        rtt
+                                    } else {
+                                        prev * 0.7 + rtt * 0.3
+                                    };
+                                    stats_ctrl
+                                        .ping_ms_bits
+                                        .store(smoothed.to_bits(), Ordering::Relaxed);
+                                }
+                                PacketKind::Punch => {
+                                    let _ = transport_ctrl.punch(from, 1, Duration::ZERO);
+                                }
+                                _ => {}
+                            },
+                            Err(_) => {}
+                        }
+                    }
+                })
+                .map_err(SonexError::Network)?;
+            self.workers.push(ctrl_handle);
+        }
+
         Ok(())
     }
 
@@ -633,6 +686,10 @@ impl SonexEngine {
                 let mut resampled = Vec::with_capacity(samples_per_frame * 2);
                 let i16_codec = PcmI16Codec;
                 let f32_codec = PcmF32Codec;
+                let mut cur_src_rate = src_rate;
+                let mut cur_src_ch = src_ch;
+                let mut resampler =
+                    audio::StatefulResampler::new(cur_src_rate, cur_src_ch, hw_rate, hw_ch);
                 let mut ping_seq: u32 = 0;
                 let mut last_ping = Instant::now() - Duration::from_secs(1);
 
@@ -720,14 +777,19 @@ impl SonexEngine {
                             _ => Ok(()),
                         };
                         if res.is_ok() {
-                            audio::resample_and_remix(
-                                &decoded,
-                                src_rate,
-                                src_ch,
-                                hw_rate,
-                                hw_ch,
-                                &mut resampled,
-                            );
+                            let pkt_rate = pkt.header.sample_rate.max(8000);
+                            let pkt_ch = (pkt.header.channels as usize).max(1);
+                            if pkt_rate != cur_src_rate || pkt_ch != cur_src_ch {
+                                cur_src_rate = pkt_rate;
+                                cur_src_ch = pkt_ch;
+                                resampler = audio::StatefulResampler::new(
+                                    cur_src_rate,
+                                    cur_src_ch,
+                                    hw_rate,
+                                    hw_ch,
+                                );
+                            }
+                            resampler.process(&decoded, &mut resampled);
                             let _ = prod.push_slice(&resampled);
                         }
                     }
@@ -769,33 +831,19 @@ impl Drop for SonexEngine {
 
 fn push_resampled_input<P: Producer<Item = f32>>(
     data: &[f32],
-    hw_rate: u32,
-    hw_ch: usize,
-    target_rate: u32,
-    target_ch: usize,
+    resampler: &mut audio::StatefulResampler,
+    resampled: &mut Vec<f32>,
     muted: bool,
     gain: f32,
     prod: &mut P,
 ) {
+    resampler.process(data, resampled);
     if muted {
-        let dst_frames =
-            ((data.len() / hw_ch.max(1)) as u64 * target_rate as u64 / hw_rate.max(1) as u64)
-                .max(1) as usize;
-        let zeros = vec![0.0_f32; dst_frames * target_ch];
-        let _ = prod.push_slice(&zeros);
-        return;
-    }
-
-    let mut resampled = Vec::with_capacity(data.len());
-    if hw_rate == target_rate && hw_ch == target_ch {
-        resampled.extend_from_slice(data);
-    } else {
-        audio::resample_and_remix(data, hw_rate, hw_ch, target_rate, target_ch, &mut resampled);
-    }
-    if (gain - 1.0).abs() > f32::EPSILON {
-        for s in &mut resampled {
+        resampled.fill(0.0);
+    } else if (gain - 1.0).abs() > f32::EPSILON {
+        for s in resampled.iter_mut() {
             *s = (*s * gain).clamp(-1.0, 1.0);
         }
     }
-    let _ = prod.push_slice(&resampled);
+    let _ = prod.push_slice(resampled);
 }

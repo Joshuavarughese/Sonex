@@ -3,3 +3,4 @@ Cargo.lock
 *.profraw
 *.dsym
 .DS_Store
+sonex_app/android/app/src/main/jniLibs/
