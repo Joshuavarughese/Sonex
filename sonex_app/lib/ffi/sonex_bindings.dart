@@ -370,7 +370,9 @@ class SonexNative {
     if (Platform.isAndroid) {
       return ['libsonex_ffi.so'];
     }
+    final exeDir = File(Platform.resolvedExecutable).parent;
     return [
+      '${exeDir.path}/lib/libsonex_ffi.so',
       'libsonex_ffi.so',
       '../target/release/libsonex_ffi.so',
       '../target/debug/libsonex_ffi.so',

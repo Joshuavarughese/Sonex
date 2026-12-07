@@ -126,3 +126,12 @@ if(NOT CMAKE_BUILD_TYPE MATCHES "Debug")
   install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
 endif()
+
+# Bundle Rust libsonex_ffi.so into lib/ if built.
+set(SONEX_FFI_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../../target/release/libsonex_ffi.so")
+set(SONEX_FFI_DEBUG "${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug/libsonex_ffi.so")
+if(EXISTS "${SONEX_FFI_RELEASE}")
+  install(FILES "${SONEX_FFI_RELEASE}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+elseif(EXISTS "${SONEX_FFI_DEBUG}")
+  install(FILES "${SONEX_FFI_DEBUG}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+endif()
