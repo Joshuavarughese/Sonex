@@ -13,7 +13,6 @@ class HomeScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = AppStateScope.of(context);
-    final theme = Theme.of(context);
     final isDark = state.themeMode == ThemeMode.dark;
 
     return Scaffold(
@@ -22,7 +21,15 @@ class HomeScreen extends StatelessWidget {
         scrolledUnderElevation: 0,
         title: Row(
           children: [
-            Icon(Icons.podcasts, size: 22, color: theme.colorScheme.primary),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(7),
+              child: Image.asset(
+                'assets/sonex_logo.png',
+                width: 28,
+                height: 28,
+                fit: BoxFit.cover,
+              ),
+            ),
             const SizedBox(width: 10),
             const Text(
               'Sonex',
