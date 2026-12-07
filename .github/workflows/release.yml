@@ -58,7 +58,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.29.0"
           channel: stable
       - name: Build Rust FFI DLL
         run: cargo build --release -p sonex-ffi
@@ -83,7 +82,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.29.0"
           channel: stable
       - name: Build Rust FFI dylib
         run: cargo build --release -p sonex-ffi
@@ -109,7 +107,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.29.0"
           channel: stable
       - name: Build Rust FFI so
         run: cargo build --release -p sonex-ffi
