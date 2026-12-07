@@ -8,7 +8,7 @@ use sonex_core::jitter::JitterBuffer;
 use sonex_core::packet::{
     flags, AudioCodec, AudioPacket, PacketHeader, PcmI16Codec, PACKET_VERSION,
 };
-use sonex_core::stun::DEFAULT_STUN_SERVERS;
+use sonex_core::stun::{NatKind, DEFAULT_STUN_SERVERS};
 use sonex_core::transport::UdpTransport;
 use sonex_core::{EngineConfig, SonexEngine, StreamDirection};
 
@@ -101,16 +101,40 @@ fn cmd_stun(args: &[String]) {
             std::process::exit(1);
         }
     };
-    println!("Local UDP socket: {}", transport.local_addr().unwrap());
-    println!("Querying STUN servers: {:?}", DEFAULT_STUN_SERVERS);
+    println!("Local IPv4 UDP socket: {}", transport.local_addr().unwrap());
+    if let Some(v6) = transport.ipv6_local_addr() {
+        println!("Local IPv6 UDP socket: {v6}");
+    }
+    println!("Probing NAT via Google STUN + Cloudflare STUN...");
 
-    match transport.discover_public_addr(DEFAULT_STUN_SERVERS, Duration::from_secs(2)) {
-        Ok((public_addr, server)) => {
-            println!("Public reflexive address: {public_addr} (via {server})");
+    match transport.probe_nat(Duration::from_secs(2)) {
+        Ok(report) => {
+            println!(
+                "IPv4 Primary   : {} (via {})",
+                report.primary_addr, report.primary_server
+            );
+            if let (Some(sec), Some(srv)) = (report.secondary_addr, report.secondary_server) {
+                println!("IPv4 Secondary : {sec} (via {srv})");
+            }
+            match report.nat_kind {
+                NatKind::Cone => println!("NAT Type       : Cone NAT (P2P friendly)"),
+                NatKind::Symmetric { stride } => println!(
+                    "NAT Type       : Symmetric NAT (port stride = {stride:+}, use --punch + auto-latch)"
+                ),
+                NatKind::Unknown => println!("NAT Type       : Unknown (secondary STUN unreachable)"),
+            }
         }
         Err(e) => {
-            eprintln!("STUN discovery failed: {e}");
-            std::process::exit(1);
+            eprintln!("IPv4 STUN discovery failed: {e}");
+        }
+    }
+
+    match transport.discover_ipv6_addr(DEFAULT_STUN_SERVERS, Duration::from_secs(2)) {
+        Ok((v6_addr, srv)) => {
+            println!("IPv6 Public    : {v6_addr} (via {srv})");
+        }
+        Err(_) => {
+            println!("IPv6 Public    : unavailable on this network");
         }
     }
 }
@@ -293,14 +317,22 @@ fn cmd_stream(args: &[String]) {
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_secs(1));
         let s = engine.stats();
+        let ping_str = if s.ping_ms >= 0.0 {
+            format!("{:.1}ms", s.ping_ms)
+        } else {
+            "--".to_string()
+        };
         println!(
-            "tx: {} pkts ({} B) | rx: {} pkts ({} B) | late: {} | overflow: {} | lost: {}",
+            "tx: {} pkts ({} B) | rx: {} pkts ({} B) | ping: {} | lat: {:.1}ms | in: {:.2} | out: {:.2} | late: {} | lost: {}",
             s.packets_sent,
             s.bytes_sent,
             s.packets_received,
             s.bytes_received,
+            ping_str,
+            s.estimated_latency_ms,
+            s.input_peak,
+            s.output_peak,
             s.dropped_late,
-            s.dropped_overflow,
             s.lost_frames
         );
     }

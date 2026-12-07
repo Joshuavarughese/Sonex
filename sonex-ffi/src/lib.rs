@@ -4,7 +4,7 @@ use std::os::raw::c_char;
 use std::time::Duration;
 
 use sonex_core::audio;
-use sonex_core::stun::DEFAULT_STUN_SERVERS;
+use sonex_core::stun::{NatKind, DEFAULT_STUN_SERVERS};
 use sonex_core::{EngineConfig, SonexEngine, StreamDirection};
 
 /// Opaque handle passed across the C ABI (for Dart/Flutter `dart:ffi`).
@@ -23,6 +23,11 @@ pub struct SonexStatsC {
     pub dropped_late: u64,
     pub dropped_overflow: u64,
     pub lost_frames: u64,
+    pub ping_ms: f32,
+    pub estimated_latency_ms: f32,
+    pub input_peak: f32,
+    pub output_peak: f32,
+    pub jitter_depth_frames: u32,
     pub muted: u8,
     pub running: u8,
 }
@@ -51,6 +56,21 @@ fn write_c_str(s: &str, out_buf: *mut c_char, buf_len: usize) -> i32 {
     0
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Create a new `SonexEngine` instance.
 ///
 /// `direction`: 1 = SendOnly, 2 = ReceiveOnly, 3 = Duplex.
@@ -59,6 +79,33 @@ fn write_c_str(s: &str, out_buf: *mut c_char, buf_len: usize) -> i32 {
 pub extern "C" fn sonex_create(
     direction: u8,
     bind_addr: *const c_char,
+    input_device: *const c_char,
+    output_device: *const c_char,
+    sample_rate: u32,
+    channels: u8,
+    frame_duration_ms: u16,
+) -> *mut SonexHandle {
+    sonex_create_with_ids(
+        direction,
+        bind_addr,
+        -1,
+        -1,
+        input_device,
+        output_device,
+        sample_rate,
+        channels,
+        frame_duration_ms,
+    )
+}
+
+/// Create a new `SonexEngine` instance with explicit numeric device IDs
+/// (`-1` = use name or system default).
+#[no_mangle]
+pub extern "C" fn sonex_create_with_ids(
+    direction: u8,
+    bind_addr: *const c_char,
+    input_device_id: i32,
+    output_device_id: i32,
     input_device: *const c_char,
     output_device: *const c_char,
     sample_rate: u32,
@@ -78,6 +125,16 @@ pub extern "C" fn sonex_create(
         bind_addr: bind,
         input_device: parse_c_str(input_device).map(str::to_string),
         output_device: parse_c_str(output_device).map(str::to_string),
+        input_device_id: if input_device_id >= 0 {
+            Some(input_device_id)
+        } else {
+            None
+        },
+        output_device_id: if output_device_id >= 0 {
+            Some(output_device_id)
+        } else {
+            None
+        },
         sample_rate: if sample_rate == 0 { 48_000 } else { sample_rate },
         channels: if channels == 0 { 1 } else { channels },
         frame_duration_ms: if frame_duration_ms == 0 {
@@ -104,6 +161,24 @@ pub extern "C" fn sonex_destroy(handle: *mut SonexHandle) {
     }
 }
 
+/// Set or update numeric input/output device IDs (`-1` = default) before `sonex_start`.
+/// On Android, pass `AudioDeviceInfo.getId()` from Kotlin.
+#[no_mangle]
+pub extern "C" fn sonex_set_device_ids(
+    handle: *mut SonexHandle,
+    input_id: i32,
+    output_id: i32,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    h.engine
+        .set_input_device(if input_id >= 0 { Some(input_id) } else { None }, None);
+    h.engine
+        .set_output_device(if output_id >= 0 { Some(output_id) } else { None }, None);
+    0
+}
+
 /// Set or update the remote peer `IP:Port`. Returns 0 on success, negative on error.
 #[no_mangle]
 pub extern "C" fn sonex_set_peer(handle: *mut SonexHandle, peer_addr: *const c_char) -> i32 {
@@ -118,6 +193,40 @@ pub extern "C" fn sonex_set_peer(handle: *mut SonexHandle, peer_addr: *const c_c
     };
     h.engine.set_peer(addr);
     0
+}
+
+/// Write the currently bound local `IP:Port` into `out_buf`.
+#[no_mangle]
+pub extern "C" fn sonex_get_local_addr(
+    handle: *mut SonexHandle,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    match h.engine.local_addr() {
+        Ok(addr) => write_c_str(&addr.to_string(), out_buf, buf_len),
+        Err(_) => -4,
+    }
+}
+
+/// Write the active/latched peer `IP:Port` into `out_buf` (empty string if unset).
+#[no_mangle]
+pub extern "C" fn sonex_get_peer_addr(
+    handle: *mut SonexHandle,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    let s = h
+        .engine
+        .peer_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    write_c_str(&s, out_buf, buf_len)
 }
 
 /// Query Google/Cloudflare STUN servers and write `"IP:PORT"` into `out_buf`.
@@ -139,11 +248,51 @@ pub extern "C" fn sonex_discover_public_addr(
     }
 }
 
+/// Probe NAT type using Google + Cloudflare STUN.
+///
+/// Writes `"cone|<ip:port>"`, `"symmetric:<stride>|<ip:port>"`, or `"unknown|<ip:port>"`
+/// into `out_buf`.
+#[no_mangle]
+pub extern "C" fn sonex_probe_nat(
+    handle: *mut SonexHandle,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    match h.engine.probe_nat(Duration::from_secs(2)) {
+        Ok(report) => {
+            let kind_str = match report.nat_kind {
+                NatKind::Cone => "cone".to_string(),
+                NatKind::Symmetric { stride } => format!("symmetric:{stride}"),
+                NatKind::Unknown => "unknown".to_string(),
+            };
+            write_c_str(&format!("{kind_str}|{}", report.primary_addr), out_buf, buf_len)
+        }
+        Err(_) => -4,
+    }
+}
+
 /// Send UDP hole-punch packets to `peer_addr`.
 #[no_mangle]
 pub extern "C" fn sonex_punch(
     handle: *mut SonexHandle,
     peer_addr: *const c_char,
+    attempts: u32,
+    interval_ms: u32,
+) -> i32 {
+    sonex_punch_smart(handle, peer_addr, 0, 0, attempts, interval_ms)
+}
+
+/// Send UDP hole-punch packets to `peer_addr`, with optional Symmetric-NAT
+/// port-prediction (`stride != 0`, `window` ports around predicted port).
+#[no_mangle]
+pub extern "C" fn sonex_punch_smart(
+    handle: *mut SonexHandle,
+    peer_addr: *const c_char,
+    stride: i32,
+    window: u16,
     attempts: u32,
     interval_ms: u32,
 ) -> i32 {
@@ -156,10 +305,13 @@ pub extern "C" fn sonex_punch(
     let Ok(addr) = addr_str.parse::<SocketAddr>() else {
         return -3;
     };
-    match h
-        .engine
-        .punch(addr, attempts.max(1), Duration::from_millis(interval_ms as u64))
-    {
+    match h.engine.punch_smart(
+        addr,
+        stride,
+        window,
+        attempts.max(1),
+        Duration::from_millis(interval_ms as u64),
+    ) {
         Ok(()) => 0,
         Err(_) => -4,
     }
@@ -197,7 +349,27 @@ pub extern "C" fn sonex_set_muted(handle: *mut SonexHandle, muted: bool) -> i32 
     0
 }
 
-/// Read current engine statistics into `out_stats`.
+/// Set outgoing microphone/input gain (`0.0..=4.0`, `1.0` = unity).
+#[no_mangle]
+pub extern "C" fn sonex_set_input_gain(handle: *mut SonexHandle, gain: f32) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    h.engine.set_input_gain(gain);
+    0
+}
+
+/// Set incoming speaker/output gain (`0.0..=4.0`, `1.0` = unity).
+#[no_mangle]
+pub extern "C" fn sonex_set_output_gain(handle: *mut SonexHandle, gain: f32) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    h.engine.set_output_gain(gain);
+    0
+}
+
+/// Read current engine statistics (ping, latency, peaks, packets) into `out_stats`.
 #[no_mangle]
 pub extern "C" fn sonex_get_stats(handle: *mut SonexHandle, out_stats: *mut SonexStatsC) -> i32 {
     let Some(h) = (unsafe { handle.as_ref() }) else {
@@ -216,6 +388,11 @@ pub extern "C" fn sonex_get_stats(handle: *mut SonexHandle, out_stats: *mut Sone
             dropped_late: s.dropped_late,
             dropped_overflow: s.dropped_overflow,
             lost_frames: s.lost_frames,
+            ping_ms: s.ping_ms,
+            estimated_latency_ms: s.estimated_latency_ms,
+            input_peak: s.input_peak,
+            output_peak: s.output_peak,
+            jitter_depth_frames: s.jitter_depth_frames,
             muted: u8::from(s.muted),
             running: u8::from(h.engine.is_running()),
         };
@@ -249,6 +426,39 @@ pub extern "C" fn sonex_list_devices(
                 .collect::<Vec<_>>()
                 .join("\n");
             write_c_str(&joined, out_buf, buf_len)
+        }
+        Err(_) => -4,
+    }
+}
+
+/// Write a JSON array of audio devices (`[{"id":0,"name":"...","is_default":true}]`)
+/// into `out_buf` for easy parsing in Dart (`jsonDecode`).
+#[no_mangle]
+pub extern "C" fn sonex_list_devices_json(
+    is_input: bool,
+    out_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    let list = if is_input {
+        audio::list_input_devices()
+    } else {
+        audio::list_output_devices()
+    };
+    match list {
+        Ok(devs) => {
+            let entries: Vec<String> = devs
+                .into_iter()
+                .map(|d| {
+                    format!(
+                        "{{\"id\":{},\"name\":\"{}\",\"is_default\":{}}}",
+                        d.index,
+                        json_escape(&d.name),
+                        d.is_default
+                    )
+                })
+                .collect();
+            let json = format!("[{}]", entries.join(","));
+            write_c_str(&json, out_buf, buf_len)
         }
         Err(_) => -4,
     }

@@ -10,6 +10,28 @@ pub const DEFAULT_STUN_SERVERS: &[&str] = &[
     "stun.cloudflare.com:3478",
 ];
 
+/// Detected NAT mapping behavior for a UDP socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatKind {
+    /// Same external port for different STUN destinations (Wi-Fi / Cone NAT).
+    Cone,
+    /// Different external ports per destination (4G/5G CGNAT / Symmetric NAT).
+    /// `stride` is the port difference between two consecutive STUN queries.
+    Symmetric { stride: i32 },
+    /// Could not compare two STUN servers (e.g., only one reachable).
+    Unknown,
+}
+
+/// Result of probing NAT behavior using two independent STUN servers.
+#[derive(Debug, Clone)]
+pub struct NatReport {
+    pub primary_addr: SocketAddr,
+    pub primary_server: String,
+    pub secondary_addr: Option<SocketAddr>,
+    pub secondary_server: Option<String>,
+    pub nat_kind: NatKind,
+}
+
 const STUN_BINDING_REQUEST: u16 = 0x0001;
 const STUN_BINDING_RESPONSE: u16 = 0x0101;
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -69,6 +91,42 @@ pub fn discover_public_addr_any(
         }
     }
     Err(last_err.unwrap_or_else(|| SonexError::Stun("no STUN servers provided".into())))
+}
+
+/// Probe NAT mapping behavior by querying a primary STUN server (e.g. Google)
+/// and a secondary STUN server (e.g. Cloudflare) from the *same* UDP socket.
+pub fn probe_nat(
+    socket: &UdpSocket,
+    primary_server: &str,
+    secondary_server: &str,
+    timeout: Duration,
+) -> Result<NatReport> {
+    let primary_addr = discover_public_addr(socket, primary_server, timeout)?;
+    match discover_public_addr(socket, secondary_server, timeout) {
+        Ok(secondary_addr) => {
+            let nat_kind = if primary_addr.port() == secondary_addr.port() {
+                NatKind::Cone
+            } else {
+                NatKind::Symmetric {
+                    stride: secondary_addr.port() as i32 - primary_addr.port() as i32,
+                }
+            };
+            Ok(NatReport {
+                primary_addr,
+                primary_server: primary_server.to_string(),
+                secondary_addr: Some(secondary_addr),
+                secondary_server: Some(secondary_server.to_string()),
+                nat_kind,
+            })
+        }
+        Err(_) => Ok(NatReport {
+            primary_addr,
+            primary_server: primary_server.to_string(),
+            secondary_addr: None,
+            secondary_server: None,
+            nat_kind: NatKind::Unknown,
+        }),
+    }
 }
 
 /// Build a 20-byte RFC 5389 STUN Binding Request.

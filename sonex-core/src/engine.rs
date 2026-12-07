@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,12 +36,19 @@ pub struct EngineConfig {
     pub peer_addr: Option<SocketAddr>,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
+    /// Optional numeric device index (Desktop) or Android AudioDeviceInfo ID.
+    pub input_device_id: Option<i32>,
+    /// Optional numeric device index (Desktop) or Android AudioDeviceInfo ID.
+    pub output_device_id: Option<i32>,
     pub sample_rate: u32,
     pub channels: u8,
     pub frame_duration_ms: u16,
     pub jitter_target_frames: usize,
     pub jitter_max_frames: usize,
     pub use_pcm_f32: bool,
+    /// Automatically latch `peer_addr` to the source `SocketAddr` of incoming
+    /// valid Sonex packets (essential for Mobile 4G/5G Symmetric NAT -> Wi-Fi).
+    pub auto_latch_peer: bool,
 }
 
 impl Default for EngineConfig {
@@ -52,18 +59,21 @@ impl Default for EngineConfig {
             peer_addr: None,
             input_device: None,
             output_device: None,
+            input_device_id: None,
+            output_device_id: None,
             sample_rate: 48_000,
             channels: 1,
             frame_duration_ms: 10,
             jitter_target_frames: 2,
             jitter_max_frames: 12,
             use_pcm_f32: false,
+            auto_latch_peer: true,
         }
     }
 }
 
-/// Live runtime statistics snapshot.
-#[derive(Debug, Default, Clone, Copy)]
+/// Live runtime statistics snapshot for UI display (Dart/Flutter FFI).
+#[derive(Debug, Clone, Copy)]
 pub struct EngineStats {
     pub packets_sent: u64,
     pub packets_received: u64,
@@ -72,10 +82,39 @@ pub struct EngineStats {
     pub dropped_late: u64,
     pub dropped_overflow: u64,
     pub lost_frames: u64,
+    /// Smoothed round-trip ping in milliseconds (`-1.0` until first Pong).
+    pub ping_ms: f32,
+    /// Estimated one-way audio latency in ms (RTT/2 + jitter buffer + frame size).
+    pub estimated_latency_ms: f32,
+    /// Normalized microphone/input peak level (`0.0..=1.0`).
+    pub input_peak: f32,
+    /// Normalized speaker/output peak level (`0.0..=1.0`).
+    pub output_peak: f32,
+    /// Current number of frames queued in the jitter buffer.
+    pub jitter_depth_frames: u32,
     pub muted: bool,
 }
 
-#[derive(Default)]
+impl Default for EngineStats {
+    fn default() -> Self {
+        Self {
+            packets_sent: 0,
+            packets_received: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            dropped_late: 0,
+            dropped_overflow: 0,
+            lost_frames: 0,
+            ping_ms: -1.0,
+            estimated_latency_ms: 0.0,
+            input_peak: 0.0,
+            output_peak: 0.0,
+            jitter_depth_frames: 0,
+            muted: false,
+        }
+    }
+}
+
 struct AtomicStats {
     packets_sent: AtomicU64,
     packets_received: AtomicU64,
@@ -84,6 +123,28 @@ struct AtomicStats {
     dropped_late: AtomicU64,
     dropped_overflow: AtomicU64,
     lost_frames: AtomicU64,
+    ping_ms_bits: AtomicU32,
+    input_peak_bits: AtomicU32,
+    output_peak_bits: AtomicU32,
+    jitter_depth_frames: AtomicU32,
+}
+
+impl Default for AtomicStats {
+    fn default() -> Self {
+        Self {
+            packets_sent: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            dropped_late: AtomicU64::new(0),
+            dropped_overflow: AtomicU64::new(0),
+            lost_frames: AtomicU64::new(0),
+            ping_ms_bits: AtomicU32::new((-1.0_f32).to_bits()),
+            input_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            output_peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            jitter_depth_frames: AtomicU32::new(0),
+        }
+    }
 }
 
 /// Core low-latency P2P UDP audio streaming engine.
@@ -93,7 +154,10 @@ pub struct SonexEngine {
     peer: Arc<RwLock<Option<SocketAddr>>>,
     running: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    input_gain: Arc<AtomicU32>,
+    output_gain: Arc<AtomicU32>,
     stats: Arc<AtomicStats>,
+    start_instant: Instant,
     input_stream: Option<Stream>,
     output_stream: Option<Stream>,
     workers: Vec<JoinHandle<()>>,
@@ -128,7 +192,10 @@ impl SonexEngine {
             peer,
             running: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
+            input_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            output_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             stats: Arc::new(AtomicStats::default()),
+            start_instant: Instant::now(),
             input_stream: None,
             output_stream: None,
             workers: Vec::new(),
@@ -139,10 +206,34 @@ impl SonexEngine {
         self.transport.local_addr()
     }
 
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.peer.read().ok().and_then(|g| *g)
+    }
+
     pub fn set_peer(&self, addr: SocketAddr) {
         if let Ok(mut guard) = self.peer.write() {
             *guard = Some(addr);
         }
+    }
+
+    pub fn set_input_gain(&self, gain: f32) {
+        self.input_gain
+            .store(gain.clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_output_gain(&self, gain: f32) {
+        self.output_gain
+            .store(gain.clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_input_device(&mut self, id: Option<i32>, name: Option<String>) {
+        self.config.input_device_id = id;
+        self.config.input_device = name;
+    }
+
+    pub fn set_output_device(&mut self, id: Option<i32>, name: Option<String>) {
+        self.config.output_device_id = id;
+        self.config.output_device = name;
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -166,11 +257,43 @@ impl SonexEngine {
             .discover_public_addr(servers, per_server_timeout)
     }
 
+    pub fn discover_ipv6_addr(
+        &self,
+        servers: &[&str],
+        per_server_timeout: Duration,
+    ) -> Result<(SocketAddr, String)> {
+        self.transport
+            .discover_ipv6_addr(servers, per_server_timeout)
+    }
+
+    pub fn probe_nat(&self, timeout: Duration) -> Result<crate::stun::NatReport> {
+        self.transport.probe_nat(timeout)
+    }
+
     pub fn punch(&self, peer: SocketAddr, attempts: u32, interval: Duration) -> Result<()> {
         self.transport.punch(peer, attempts, interval)
     }
 
+    pub fn punch_smart(
+        &self,
+        peer: SocketAddr,
+        stride: i32,
+        window: u16,
+        attempts: u32,
+        interval: Duration,
+    ) -> Result<()> {
+        self.transport
+            .punch_smart(peer, stride, window, attempts, interval)
+    }
+
     pub fn stats(&self) -> EngineStats {
+        let ping_ms = f32::from_bits(self.stats.ping_ms_bits.load(Ordering::Relaxed));
+        let jitter_depth_frames = self.stats.jitter_depth_frames.load(Ordering::Relaxed);
+        let frame_ms = self.config.frame_duration_ms as f32;
+        let network_one_way = if ping_ms >= 0.0 { ping_ms * 0.5 } else { 0.0 };
+        let estimated_latency_ms =
+            network_one_way + (jitter_depth_frames as f32 * frame_ms) + frame_ms;
+
         EngineStats {
             packets_sent: self.stats.packets_sent.load(Ordering::Relaxed),
             packets_received: self.stats.packets_received.load(Ordering::Relaxed),
@@ -179,6 +302,11 @@ impl SonexEngine {
             dropped_late: self.stats.dropped_late.load(Ordering::Relaxed),
             dropped_overflow: self.stats.dropped_overflow.load(Ordering::Relaxed),
             lost_frames: self.stats.lost_frames.load(Ordering::Relaxed),
+            ping_ms,
+            estimated_latency_ms,
+            input_peak: f32::from_bits(self.stats.input_peak_bits.load(Ordering::Relaxed)),
+            output_peak: f32::from_bits(self.stats.output_peak_bits.load(Ordering::Relaxed)),
+            jitter_depth_frames,
             muted: self.is_muted(),
         }
     }
@@ -223,7 +351,10 @@ impl SonexEngine {
     }
 
     fn start_sender(&mut self, samples_per_frame: usize, ring_capacity: usize) -> Result<()> {
-        let device = audio::select_input_device(self.config.input_device.as_deref())?;
+        let device = audio::select_input_device_by_id_or_name(
+            self.config.input_device_id,
+            self.config.input_device.as_deref(),
+        )?;
         let (hw_cfg, hw_fmt) = audio::pick_input_config(
             &device,
             self.config.sample_rate,
@@ -237,19 +368,32 @@ impl SonexEngine {
         let rb = HeapRb::<f32>::new(ring_capacity);
         let (mut prod, mut cons) = rb.split();
         let muted_flag = Arc::clone(&self.muted);
+        let in_gain = Arc::clone(&self.input_gain);
+        let stats_cb = Arc::clone(&self.stats);
 
         let err_fn = |err| warn!("audio input stream error: {err}");
         let stream = match hw_fmt {
             SampleFormat::F32 => device.build_input_stream(
                 &hw_cfg,
                 move |data: &[f32], _| {
+                    let gain = f32::from_bits(in_gain.load(Ordering::Relaxed));
+                    let muted = muted_flag.load(Ordering::Relaxed);
+                    let peak = if muted {
+                        0.0
+                    } else {
+                        (audio::compute_peak(data) * gain).min(1.0)
+                    };
+                    stats_cb
+                        .input_peak_bits
+                        .store(peak.to_bits(), Ordering::Relaxed);
                     push_resampled_input(
                         data,
                         hw_rate,
                         hw_ch,
                         target_rate,
                         target_ch,
-                        muted_flag.load(Ordering::Relaxed),
+                        muted,
+                        gain,
                         &mut prod,
                     );
                 },
@@ -259,17 +403,28 @@ impl SonexEngine {
             SampleFormat::I16 => device.build_input_stream(
                 &hw_cfg,
                 move |data: &[i16], _| {
+                    let gain = f32::from_bits(in_gain.load(Ordering::Relaxed));
+                    let muted = muted_flag.load(Ordering::Relaxed);
                     let mut tmp = Vec::with_capacity(data.len());
                     for &s in data {
                         tmp.push(s as f32 / i16::MAX as f32);
                     }
+                    let peak = if muted {
+                        0.0
+                    } else {
+                        (audio::compute_peak(&tmp) * gain).min(1.0)
+                    };
+                    stats_cb
+                        .input_peak_bits
+                        .store(peak.to_bits(), Ordering::Relaxed);
                     push_resampled_input(
                         &tmp,
                         hw_rate,
                         hw_ch,
                         target_rate,
                         target_ch,
-                        muted_flag.load(Ordering::Relaxed),
+                        muted,
+                        gain,
                         &mut prod,
                     );
                 },
@@ -297,6 +452,7 @@ impl SonexEngine {
         let use_f32 = self.config.use_pcm_f32;
         let channels = self.config.channels;
         let sample_rate = self.config.sample_rate;
+        let start_time = self.start_instant;
 
         let handle = thread::Builder::new()
             .name("sonex-udp-tx".into())
@@ -310,9 +466,23 @@ impl SonexEngine {
                 let mut payload = Vec::with_capacity(samples_per_frame * 4);
                 let mut wire = Vec::with_capacity(samples_per_frame * 4 + 32);
                 let mut seq: u32 = 0;
-                let start_time = Instant::now();
+                let mut ping_seq: u32 = 0;
+                let mut last_ping = Instant::now() - Duration::from_secs(1);
 
                 while running.load(Ordering::Relaxed) {
+                    if let Some(peer) = peer_lock.read().ok().and_then(|g| *g) {
+                        if last_ping.elapsed() >= Duration::from_millis(500) {
+                            let ping_pkt = AudioPacket::control(
+                                PacketKind::Ping,
+                                ping_seq,
+                                start_time.elapsed().as_millis() as u64,
+                            );
+                            let _ = transport.send_packet(&ping_pkt, peer, &mut wire);
+                            ping_seq = ping_seq.wrapping_add(1);
+                            last_ping = Instant::now();
+                        }
+                    }
+
                     if cons.occupied_len() < samples_per_frame {
                         thread::sleep(Duration::from_millis(2));
                         continue;
@@ -368,7 +538,10 @@ impl SonexEngine {
     }
 
     fn start_receiver(&mut self, samples_per_frame: usize, ring_capacity: usize) -> Result<()> {
-        let device = audio::select_output_device(self.config.output_device.as_deref())?;
+        let device = audio::select_output_device_by_id_or_name(
+            self.config.output_device_id,
+            self.config.output_device.as_deref(),
+        )?;
         let (hw_cfg, hw_fmt) = audio::pick_output_config(
             &device,
             self.config.sample_rate,
@@ -381,16 +554,26 @@ impl SonexEngine {
 
         let rb = HeapRb::<f32>::new(ring_capacity);
         let (mut prod, mut cons) = rb.split();
+        let out_gain = Arc::clone(&self.output_gain);
+        let stats_cb = Arc::clone(&self.stats);
 
         let err_fn = |err| warn!("audio output stream error: {err}");
         let stream = match hw_fmt {
             SampleFormat::F32 => device.build_output_stream(
                 &hw_cfg,
                 move |data: &mut [f32], _| {
+                    let gain = f32::from_bits(out_gain.load(Ordering::Relaxed));
                     let popped = cons.pop_slice(data);
+                    for s in &mut data[..popped] {
+                        *s = (*s * gain).clamp(-1.0, 1.0);
+                    }
                     if popped < data.len() {
                         data[popped..].fill(0.0);
                     }
+                    let peak = audio::compute_peak(&data[..popped]);
+                    stats_cb
+                        .output_peak_bits
+                        .store(peak.to_bits(), Ordering::Relaxed);
                 },
                 err_fn,
                 None,
@@ -398,14 +581,21 @@ impl SonexEngine {
             SampleFormat::I16 => device.build_output_stream(
                 &hw_cfg,
                 move |data: &mut [i16], _| {
+                    let gain = f32::from_bits(out_gain.load(Ordering::Relaxed));
                     let mut tmp = vec![0.0_f32; data.len()];
                     let popped = cons.pop_slice(&mut tmp);
                     for i in 0..popped {
-                        data[i] = (tmp[i].clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                        let s = (tmp[i] * gain).clamp(-1.0, 1.0);
+                        tmp[i] = s;
+                        data[i] = (s * i16::MAX as f32) as i16;
                     }
                     if popped < data.len() {
                         data[popped..].fill(0);
                     }
+                    let peak = audio::compute_peak(&tmp[..popped]);
+                    stats_cb
+                        .output_peak_bits
+                        .store(peak.to_bits(), Ordering::Relaxed);
                 },
                 err_fn,
                 None,
@@ -425,34 +615,87 @@ impl SonexEngine {
 
         let running = Arc::clone(&self.running);
         let transport = self.transport.clone();
+        let peer_lock = Arc::clone(&self.peer);
+        let auto_latch = self.config.auto_latch_peer;
         let stats = Arc::clone(&self.stats);
         let target_depth = self.config.jitter_target_frames;
         let max_depth = self.config.jitter_max_frames;
+        let start_time = self.start_instant;
+        let is_recv_only = self.config.direction == StreamDirection::ReceiveOnly;
 
         let handle = thread::Builder::new()
             .name("sonex-udp-rx".into())
             .spawn(move || {
                 let mut recv_buf = vec![0u8; 4096];
+                let mut wire = Vec::with_capacity(64);
                 let mut jb = JitterBuffer::new(target_depth, max_depth);
                 let mut decoded = Vec::with_capacity(samples_per_frame);
                 let mut resampled = Vec::with_capacity(samples_per_frame * 2);
                 let i16_codec = PcmI16Codec;
                 let f32_codec = PcmF32Codec;
+                let mut ping_seq: u32 = 0;
+                let mut last_ping = Instant::now() - Duration::from_secs(1);
 
                 while running.load(Ordering::Relaxed) {
+                    if is_recv_only && last_ping.elapsed() >= Duration::from_millis(500) {
+                        if let Some(peer) = peer_lock.read().ok().and_then(|g| *g) {
+                            let ping_pkt = AudioPacket::control(
+                                PacketKind::Ping,
+                                ping_seq,
+                                start_time.elapsed().as_millis() as u64,
+                            );
+                            let _ = transport.send_packet(&ping_pkt, peer, &mut wire);
+                            ping_seq = ping_seq.wrapping_add(1);
+                            last_ping = Instant::now();
+                        }
+                    }
+
                     match transport.recv_packet(&mut recv_buf) {
-                        Ok((pkt, _from)) => {
+                        Ok((pkt, from)) => {
                             let bytes = 24 + pkt.payload.len() as u64;
                             stats.packets_received.fetch_add(1, Ordering::Relaxed);
                             stats.bytes_received.fetch_add(bytes, Ordering::Relaxed);
+
+                            if auto_latch {
+                                if let Ok(mut guard) = peer_lock.write() {
+                                    if *guard != Some(from) {
+                                        *guard = Some(from);
+                                    }
+                                }
+                            }
 
                             match pkt.header.kind {
                                 PacketKind::AudioPcmI16 | PacketKind::AudioPcmF32 => {
                                     jb.push(pkt);
                                 }
-                                PacketKind::KeepAlive | PacketKind::Punch => {
-                                    // Control packet acknowledged; no audio to buffer.
+                                PacketKind::Punch => {
+                                    // Reply with a single punch ack so the sender's NAT opens too.
+                                    let _ = transport.punch(from, 1, Duration::ZERO);
                                 }
+                                PacketKind::Ping => {
+                                    let pong = AudioPacket::control(
+                                        PacketKind::Pong,
+                                        pkt.header.sequence,
+                                        pkt.header.timestamp_ms,
+                                    );
+                                    let _ = transport.send_packet(&pong, from, &mut wire);
+                                }
+                                PacketKind::Pong => {
+                                    let now_ms = start_time.elapsed().as_millis() as u64;
+                                    let rtt = now_ms.saturating_sub(pkt.header.timestamp_ms) as f32;
+                                    let prev = f32::from_bits(
+                                        stats.ping_ms_bits.load(Ordering::Relaxed),
+                                    );
+                                    let smoothed = if prev < 0.0 {
+                                        rtt
+                                    } else {
+                                        prev * 0.7 + rtt * 0.3
+                                    };
+                                    stats
+                                        .ping_ms_bits
+                                        .store(smoothed.to_bits(), Ordering::Relaxed);
+                                }
+                                PacketKind::KeepAlive => {}
                                 PacketKind::AudioOpus => {
                                     // Reserved for Stage 2/Opus codec integration.
                                 }
@@ -496,6 +739,9 @@ impl SonexEngine {
                         .dropped_overflow
                         .store(jb.dropped_overflow, Ordering::Relaxed);
                     stats.lost_frames.store(jb.lost_frames, Ordering::Relaxed);
+                    stats
+                        .jitter_depth_frames
+                        .store(jb.len() as u32, Ordering::Relaxed);
                 }
             })
             .map_err(SonexError::Network)?;
@@ -528,6 +774,7 @@ fn push_resampled_input<P: Producer<Item = f32>>(
     target_rate: u32,
     target_ch: usize,
     muted: bool,
+    gain: f32,
     prod: &mut P,
 ) {
     if muted {
@@ -539,11 +786,16 @@ fn push_resampled_input<P: Producer<Item = f32>>(
         return;
     }
 
+    let mut resampled = Vec::with_capacity(data.len());
     if hw_rate == target_rate && hw_ch == target_ch {
-        let _ = prod.push_slice(data);
+        resampled.extend_from_slice(data);
     } else {
-        let mut resampled = Vec::with_capacity(data.len());
         audio::resample_and_remix(data, hw_rate, hw_ch, target_rate, target_ch, &mut resampled);
-        let _ = prod.push_slice(&resampled);
     }
+    if (gain - 1.0).abs() > f32::EPSILON {
+        for s in &mut resampled {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+    let _ = prod.push_slice(&resampled);
 }

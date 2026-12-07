@@ -23,6 +23,10 @@ pub enum PacketKind {
     KeepAlive = 0x10,
     /// UDP hole-punch probe packet.
     Punch = 0x11,
+    /// RTT latency probe (carries sender timestamp_ms).
+    Ping = 0x12,
+    /// Echoed RTT probe response (mirrors Ping timestamp_ms).
+    Pong = 0x13,
 }
 
 impl PacketKind {
@@ -33,6 +37,8 @@ impl PacketKind {
             3 => Ok(Self::AudioOpus),
             0x10 => Ok(Self::KeepAlive),
             0x11 => Ok(Self::Punch),
+            0x12 => Ok(Self::Ping),
+            0x13 => Ok(Self::Pong),
             other => Err(SonexError::InvalidPacket(format!("unknown packet kind: {other}"))),
         }
     }

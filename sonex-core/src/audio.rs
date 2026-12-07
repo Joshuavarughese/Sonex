@@ -67,7 +67,26 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
 
 /// Select an input device by exact/substring name, or return the system default.
 pub fn select_input_device(name: Option<&str>) -> Result<Device> {
+    select_input_device_by_id_or_name(None, name)
+}
+
+/// Select an input device by numeric index (if `>= 0`) or name, falling back to default.
+pub fn select_input_device_by_id_or_name(
+    device_id: Option<i32>,
+    name: Option<&str>,
+) -> Result<Device> {
     let host = cpal::default_host();
+    if let Some(id) = device_id.filter(|&i| i >= 0) {
+        let mut devices = host
+            .input_devices()
+            .map_err(|e| SonexError::AudioDevice(e.to_string()))?;
+        if let Some(dev) = devices.nth(id as usize) {
+            return Ok(dev);
+        }
+        return Err(SonexError::AudioDevice(format!(
+            "input device id not found: {id}"
+        )));
+    }
     match name {
         None | Some("") => host
             .default_input_device()
@@ -89,7 +108,26 @@ pub fn select_input_device(name: Option<&str>) -> Result<Device> {
 
 /// Select an output device by exact/substring name, or return the system default.
 pub fn select_output_device(name: Option<&str>) -> Result<Device> {
+    select_output_device_by_id_or_name(None, name)
+}
+
+/// Select an output device by numeric index (if `>= 0`) or name, falling back to default.
+pub fn select_output_device_by_id_or_name(
+    device_id: Option<i32>,
+    name: Option<&str>,
+) -> Result<Device> {
     let host = cpal::default_host();
+    if let Some(id) = device_id.filter(|&i| i >= 0) {
+        let mut devices = host
+            .output_devices()
+            .map_err(|e| SonexError::AudioDevice(e.to_string()))?;
+        if let Some(dev) = devices.nth(id as usize) {
+            return Ok(dev);
+        }
+        return Err(SonexError::AudioDevice(format!(
+            "output device id not found: {id}"
+        )));
+    }
     match name {
         None | Some("") => host
             .default_output_device()
@@ -109,6 +147,19 @@ pub fn select_output_device(name: Option<&str>) -> Result<Device> {
                 })
         }
     }
+}
+
+/// Compute peak normalized amplitude (`0.0..=1.0`) for UI VU meter display.
+#[inline]
+pub fn compute_peak(samples: &[f32]) -> f32 {
+    let mut peak = 0.0_f32;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    peak.min(1.0)
 }
 
 /// Pick the best supported stream configuration close to `(preferred_rate, preferred_channels)`.
