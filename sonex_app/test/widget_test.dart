@@ -7,7 +7,13 @@ void main() {
   testWidgets('SonexApp navigates 4-step flow and toggles shared theme', (
     WidgetTester tester,
   ) async {
+    tester.view.physicalSize = const Size(1080, 1920);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     await tester.pumpWidget(const SonexApp());
+    await tester.pumpAndSettle();
 
     // Step 1: Audio Setup (with Test output button)
     expect(find.text('Step 1: Mode & Audio Devices'), findsOneWidget);
@@ -26,6 +32,7 @@ void main() {
     expect(find.text('Step 3: Connect to Peer'), findsOneWidget);
 
     // Step 4: Live Session (Volume Levels + Telemetry)
+    await tester.ensureVisible(find.text('4. Live'));
     await tester.tap(find.text('4. Live'));
     await tester.pumpAndSettle();
     expect(find.text('Volume Levels & Controls'), findsOneWidget);
