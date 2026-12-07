@@ -191,6 +191,22 @@ typedef _SetBoolDart = int Function(Pointer<Void> handle, bool value);
 typedef _SetFloatNative = Int32 Function(Pointer<Void> handle, Float value);
 typedef _SetFloatDart = int Function(Pointer<Void> handle, double value);
 
+typedef _SetCodecNative = Int32 Function(Pointer<Void> handle, Uint8 codec);
+typedef _SetCodecDart = int Function(Pointer<Void> handle, int codec);
+
+typedef _SetVadNative = Int32 Function(
+  Pointer<Void> handle,
+  Bool enabled,
+  Float threshold,
+  Uint32 hangoverMs,
+);
+typedef _SetVadDart = int Function(
+  Pointer<Void> handle,
+  bool enabled,
+  double threshold,
+  int hangoverMs,
+);
+
 typedef _GetStatsNative = Int32 Function(
   Pointer<Void> handle,
   Pointer<SonexStatsStruct> outStats,
@@ -263,6 +279,12 @@ class SonexNative {
     _setOutputGain = _lib
         .lookup<NativeFunction<_SetFloatNative>>('sonex_set_output_gain')
         .asFunction();
+    _setCodec = _lib
+        .lookup<NativeFunction<_SetCodecNative>>('sonex_set_codec')
+        .asFunction();
+    _setVad = _lib
+        .lookup<NativeFunction<_SetVadNative>>('sonex_set_vad')
+        .asFunction();
     _getStats = _lib
         .lookup<NativeFunction<_GetStatsNative>>('sonex_get_stats')
         .asFunction();
@@ -292,6 +314,8 @@ class SonexNative {
   late final _SetBoolDart _setMuted;
   late final _SetFloatDart _setInputGain;
   late final _SetFloatDart _setOutputGain;
+  late final _SetCodecDart _setCodec;
+  late final _SetVadDart _setVad;
   late final _GetStatsDart _getStats;
   late final _ListDevicesJsonDart _listDevicesJson;
   late final _TestOutputToneDart _testOutputTone;
@@ -470,6 +494,15 @@ class SonexNative {
 
   int setOutputGain(Pointer<Void> handle, double gain) =>
       _setOutputGain(handle, gain);
+
+  int setCodec(Pointer<Void> handle, int codec) => _setCodec(handle, codec);
+
+  int setVad(
+    Pointer<Void> handle,
+    bool enabled,
+    double threshold,
+    int hangoverMs,
+  ) => _setVad(handle, enabled, threshold, hangoverMs);
 
   int testOutputTone({int outputId = -1, int durationMs = 650}) =>
       _testOutputTone(outputId, nullptr, durationMs);

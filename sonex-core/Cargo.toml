@@ -9,3 +9,4 @@ cpal.workspace = true
 ringbuf.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+opus1.workspace = true

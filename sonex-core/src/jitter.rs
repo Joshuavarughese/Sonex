@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::packet::AudioPacket;
+use crate::packet::{flags, AudioPacket};
 
 /// Bounded, sequence-ordered jitter buffer for low-latency UDP audio playback.
 ///
@@ -36,7 +36,13 @@ impl JitterBuffer {
     pub fn push(&mut self, packet: AudioPacket) {
         let seq = packet.header.sequence;
 
-        if let Some(expected) = self.next_seq {
+        if (packet.header.flags & flags::DISCONTINUITY) != 0 {
+            // Sender resumed after a Mute or VAD silence gap; resync sequence
+            // cleanly so the gap is not counted as lost frames.
+            self.packets.clear();
+            self.next_seq = Some(seq);
+            self.primed = false;
+        } else if let Some(expected) = self.next_seq {
             // Handle wrap-around-safe sequence comparison: if seq is behind expected, drop as late.
             if seq_before(seq, expected) {
                 self.dropped_late += 1;
@@ -157,5 +163,22 @@ mod tests {
         assert_eq!(jb.pop().unwrap().header.sequence, 1);
         jb.push(make_pkt(0));
         assert_eq!(jb.dropped_late, 1);
+    }
+
+    #[test]
+    fn resyncs_on_discontinuity_flag() {
+        let mut jb = JitterBuffer::new(2, 8);
+        jb.push(make_pkt(1));
+        jb.push(make_pkt(2));
+        assert_eq!(jb.pop().unwrap().header.sequence, 1);
+
+        let mut resumed = make_pkt(500);
+        resumed.header.flags = flags::DISCONTINUITY;
+        jb.push(resumed);
+        jb.push(make_pkt(501));
+
+        assert_eq!(jb.pop().unwrap().header.sequence, 500);
+        assert_eq!(jb.lost_frames, 0);
+        assert_eq!(jb.dropped_late, 0);
     }
 }

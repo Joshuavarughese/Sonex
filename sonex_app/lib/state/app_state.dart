@@ -17,6 +17,15 @@ enum StreamMode {
   final String label;
 }
 
+enum AudioCodecMode {
+  pcmI16(1, 'PCM (Raw)'),
+  opus(3, 'Opus (Low BW)');
+
+  const AudioCodecMode(this.code, this.label);
+  final int code;
+  final String label;
+}
+
 class AppState extends ChangeNotifier {
   AppState() {
     _native = SonexNative.tryOpen();
@@ -60,6 +69,18 @@ class AppState extends ChangeNotifier {
 
   int _frameDurationMs = 10;
   int get frameDurationMs => _frameDurationMs;
+
+  AudioCodecMode _codecMode = AudioCodecMode.pcmI16;
+  AudioCodecMode get codecMode => _codecMode;
+
+  bool _vadEnabled = false;
+  bool get vadEnabled => _vadEnabled;
+
+  double _vadThreshold = 0.008;
+  double get vadThreshold => _vadThreshold;
+
+  int _vadHangoverMs = 300;
+  int get vadHangoverMs => _vadHangoverMs;
 
   // Audio devices & gains
   List<AudioDeviceItem> _inputDevices = const [];
@@ -172,6 +193,28 @@ class AppState extends ChangeNotifier {
     if (sampleRate != null) _sampleRate = sampleRate;
     if (channels != null) _channels = channels;
     if (frameDurationMs != null) _frameDurationMs = frameDurationMs;
+    if (_codecMode == AudioCodecMode.opus && _sampleRate == 44100) {
+      _sampleRate = 48000;
+    }
+    notifyListeners();
+  }
+
+  void setCodecMode(AudioCodecMode mode) {
+    if (_isStreaming || _codecMode == mode) return;
+    _codecMode = mode;
+    if (_codecMode == AudioCodecMode.opus && _sampleRate == 44100) {
+      _sampleRate = 48000;
+    }
+    notifyListeners();
+  }
+
+  void setVad({bool? enabled, double? threshold, int? hangoverMs}) {
+    if (enabled != null) _vadEnabled = enabled;
+    if (threshold != null) _vadThreshold = threshold.clamp(0.001, 0.15);
+    if (hangoverMs != null) _vadHangoverMs = hangoverMs.clamp(50, 1000);
+    if (_native != null && _handle != nullptr) {
+      _native!.setVad(_handle, _vadEnabled, _vadThreshold, _vadHangoverMs);
+    }
     notifyListeners();
   }
 
@@ -296,6 +339,8 @@ class AppState extends ChangeNotifier {
     }
     _handle = h;
     _localAddr = _native!.getLocalAddr(_handle);
+    _native!.setCodec(_handle, _codecMode.code);
+    _native!.setVad(_handle, _vadEnabled, _vadThreshold, _vadHangoverMs);
     _native!.setInputGain(_handle, _inputGain);
     _native!.setOutputGain(_handle, _outputGain);
     _native!.setMuted(_handle, _muted);

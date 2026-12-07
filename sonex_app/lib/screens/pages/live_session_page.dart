@@ -71,6 +71,25 @@ class LiveSessionPage extends StatelessWidget {
                   value: state.outputGain,
                   onChanged: state.setOutputGain,
                 ),
+                if (state.streamMode != StreamMode.receiveOnly) ...[
+                  const SizedBox(height: 4),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    secondary: const Icon(Icons.graphic_eq, size: 18),
+                    title: const Text('Silence Suppression (VAD)'),
+                    subtitle: Text(
+                      state.vadEnabled
+                          ? 'Active (${state.vadHangoverMs} ms hangover)'
+                          : 'Off (Mute still pauses packets)',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    value: state.vadEnabled,
+                    onChanged: (v) => state.setVad(enabled: v),
+                  ),
+                ],
                 const SizedBox(height: 16),
 
                 Row(

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use sonex_core::audio;
 use sonex_core::stun::{NatKind, DEFAULT_STUN_SERVERS};
-use sonex_core::{EngineConfig, SonexEngine, StreamDirection};
+use sonex_core::{CodecKind, EngineConfig, SonexEngine, StreamDirection};
 
 #[cfg(target_os = "android")]
 mod android_jni {
@@ -378,6 +378,37 @@ pub extern "C" fn sonex_set_muted(handle: *mut SonexHandle, muted: bool) -> i32 
         return -1;
     };
     h.engine.set_muted(muted);
+    0
+}
+
+/// Set audio codec before `sonex_start`: `1` = PCM i16, `2` = PCM f32, `3` = Opus.
+#[no_mangle]
+pub extern "C" fn sonex_set_codec(handle: *mut SonexHandle, codec: u8) -> i32 {
+    let Some(h) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let kind = match codec {
+        1 => CodecKind::PcmI16,
+        2 => CodecKind::PcmF32,
+        3 => CodecKind::Opus,
+        _ => return -2,
+    };
+    h.engine.set_codec(kind);
+    0
+}
+
+/// Configure optional Voice Activity Detection (silence suppression) + hangover.
+#[no_mangle]
+pub extern "C" fn sonex_set_vad(
+    handle: *mut SonexHandle,
+    enabled: bool,
+    threshold: f32,
+    hangover_ms: u32,
+) -> i32 {
+    let Some(h) = (unsafe { handle.as_ref() }) else {
+        return -1;
+    };
+    h.engine.set_vad(enabled, threshold, hangover_ms);
     0
 }
 

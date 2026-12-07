@@ -1,3 +1,5 @@
+use opus1::{Application, Channels, OpusDecoder, OpusEncoder, SampleRate};
+
 use crate::error::{Result, SonexError};
 
 /// Magic bytes ("SX") identifying a Sonex UDP packet.
@@ -252,6 +254,100 @@ impl AudioCodec for PcmF32Codec {
     }
 }
 
+fn opus_sample_rate(rate: u32) -> Result<SampleRate> {
+    match rate {
+        8_000 => Ok(SampleRate::Hz8000),
+        12_000 => Ok(SampleRate::Hz12000),
+        16_000 => Ok(SampleRate::Hz16000),
+        24_000 => Ok(SampleRate::Hz24000),
+        48_000 => Ok(SampleRate::Hz48000),
+        other => Err(SonexError::InvalidConfig(format!(
+            "Opus supports 8/12/16/24/48 kHz (got {other} Hz)"
+        ))),
+    }
+}
+
+fn opus_channels(ch: u8) -> Result<Channels> {
+    match ch {
+        1 => Ok(Channels::Mono),
+        2 => Ok(Channels::Stereo),
+        other => Err(SonexError::InvalidConfig(format!(
+            "Opus supports 1 or 2 channels (got {other})"
+        ))),
+    }
+}
+
+/// Stateful Opus frame encoder (`opus1`, pure Rust RFC 6716).
+pub struct OpusFrameEncoder {
+    encoder: OpusEncoder,
+    channels: usize,
+}
+
+impl OpusFrameEncoder {
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
+        let sr = opus_sample_rate(sample_rate)?;
+        let ch = opus_channels(channels)?;
+        let encoder = OpusEncoder::new(sr, ch, Application::Voip)
+            .map_err(|e| SonexError::AudioDevice(format!("Opus encoder init: {e:?}")))?;
+        Ok(Self {
+            encoder,
+            channels: channels as usize,
+        })
+    }
+
+    pub fn encode_f32(&mut self, samples: &[f32], out: &mut Vec<u8>) -> Result<()> {
+        let frame_size = samples.len() / self.channels;
+        out.resize(MAX_PAYLOAD_BYTES, 0);
+        let len = self
+            .encoder
+            .encode(samples, frame_size, out)
+            .map_err(|e| SonexError::AudioDevice(format!("Opus encode: {e:?}")))?;
+        out.truncate(len);
+        Ok(())
+    }
+}
+
+/// Stateful Opus frame decoder (`opus1`, pure Rust RFC 6716).
+pub struct OpusFrameDecoder {
+    decoder: OpusDecoder,
+    sample_rate: u32,
+    channels: u8,
+}
+
+impl OpusFrameDecoder {
+    pub fn new(sample_rate: u32, channels: u8) -> Result<Self> {
+        let sr = opus_sample_rate(sample_rate)?;
+        let ch = opus_channels(channels)?;
+        let decoder = OpusDecoder::new(sr, ch)
+            .map_err(|e| SonexError::AudioDevice(format!("Opus decoder init: {e:?}")))?;
+        Ok(Self {
+            decoder,
+            sample_rate,
+            channels,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u8 {
+        self.channels
+    }
+
+    pub fn decode_to_f32(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<()> {
+        // Maximum Opus frame is 120 ms (5760 samples/ch at 48 kHz).
+        let max_samples = (self.sample_rate as usize * 120 / 1000) * self.channels as usize;
+        out.resize(max_samples, 0.0);
+        let decoded_per_ch = self
+            .decoder
+            .decode(payload, max_samples / self.channels as usize, out)
+            .map_err(|e| SonexError::AudioDevice(format!("Opus decode: {e:?}")))?;
+        out.truncate(decoded_per_ch * self.channels as usize);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +384,21 @@ mod tests {
         for (a, b) in input.iter().zip(output.iter()) {
             assert!((a - b).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn roundtrip_opus_frame() {
+        let mut enc = OpusFrameEncoder::new(48_000, 1).unwrap();
+        let mut dec = OpusFrameDecoder::new(48_000, 1).unwrap();
+        let input: Vec<f32> = (0..480)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 48_000.0)).sin() * 0.4)
+            .collect();
+        let mut encoded = Vec::new();
+        enc.encode_f32(&input, &mut encoded).unwrap();
+        assert!(encoded.len() < 200, "Opus frame should be compact: {}", encoded.len());
+
+        let mut decoded = Vec::new();
+        dec.decode_to_f32(&encoded, &mut decoded).unwrap();
+        assert_eq!(decoded.len(), 480);
     }
 }

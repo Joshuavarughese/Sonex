@@ -14,10 +14,19 @@ use crate::audio;
 use crate::error::{Result, SonexError};
 use crate::jitter::JitterBuffer;
 use crate::packet::{
-    flags, AudioCodec, AudioPacket, PacketHeader, PacketKind, PcmF32Codec, PcmI16Codec,
-    PACKET_VERSION,
+    flags, AudioCodec, AudioPacket, OpusFrameDecoder, OpusFrameEncoder, PacketHeader, PacketKind,
+    PcmF32Codec, PcmI16Codec, PACKET_VERSION,
 };
 use crate::transport::UdpTransport;
+
+/// Audio wire codec selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CodecKind {
+    PcmI16 = 1,
+    PcmF32 = 2,
+    Opus = 3,
+}
 
 /// Streaming mode for a Sonex session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +54,13 @@ pub struct EngineConfig {
     pub frame_duration_ms: u16,
     pub jitter_target_frames: usize,
     pub jitter_max_frames: usize,
-    pub use_pcm_f32: bool,
+    pub codec: CodecKind,
+    /// Optional Voice Activity Detection (silence suppression).
+    pub vad_enabled: bool,
+    /// Peak amplitude threshold (`0.0..=1.0`, default `0.008` ~ -42 dBFS).
+    pub vad_threshold: f32,
+    /// Hangover duration in ms after speech stops before pausing TX.
+    pub vad_hangover_ms: u32,
     /// Automatically latch `peer_addr` to the source `SocketAddr` of incoming
     /// valid Sonex packets (essential for Mobile 4G/5G Symmetric NAT -> Wi-Fi).
     pub auto_latch_peer: bool,
@@ -66,7 +81,10 @@ impl Default for EngineConfig {
             frame_duration_ms: 10,
             jitter_target_frames: 2,
             jitter_max_frames: 12,
-            use_pcm_f32: false,
+            codec: CodecKind::PcmI16,
+            vad_enabled: false,
+            vad_threshold: 0.008,
+            vad_hangover_ms: 300,
             auto_latch_peer: true,
         }
     }
@@ -154,6 +172,9 @@ pub struct SonexEngine {
     peer: Arc<RwLock<Option<SocketAddr>>>,
     running: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    vad_enabled: Arc<AtomicBool>,
+    vad_threshold: Arc<AtomicU32>,
+    vad_hangover_ms: Arc<AtomicU32>,
     input_gain: Arc<AtomicU32>,
     output_gain: Arc<AtomicU32>,
     stats: Arc<AtomicStats>,
@@ -186,12 +207,19 @@ impl SonexEngine {
         let transport = UdpTransport::bind(&config.bind_addr)?;
         let peer = Arc::new(RwLock::new(config.peer_addr));
 
+        let vad_enabled = Arc::new(AtomicBool::new(config.vad_enabled));
+        let vad_threshold = Arc::new(AtomicU32::new(config.vad_threshold.clamp(0.0, 1.0).to_bits()));
+        let vad_hangover_ms = Arc::new(AtomicU32::new(config.vad_hangover_ms));
+
         Ok(Self {
             config,
             transport,
             peer,
             running: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(false)),
+            vad_enabled,
+            vad_threshold,
+            vad_hangover_ms,
             input_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             output_gain: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             stats: Arc::new(AtomicStats::default()),
@@ -200,6 +228,20 @@ impl SonexEngine {
             output_stream: None,
             workers: Vec::new(),
         })
+    }
+
+    pub fn set_codec(&mut self, codec: CodecKind) {
+        self.config.codec = codec;
+        if codec == CodecKind::Opus && self.config.sample_rate == 44_100 {
+            self.config.sample_rate = 48_000;
+        }
+    }
+
+    pub fn set_vad(&self, enabled: bool, threshold: f32, hangover_ms: u32) {
+        self.vad_enabled.store(enabled, Ordering::Relaxed);
+        self.vad_threshold
+            .store(threshold.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.vad_hangover_ms.store(hangover_ms, Ordering::Relaxed);
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -449,18 +491,32 @@ impl SonexEngine {
         let peer_lock = Arc::clone(&self.peer);
         let stats = Arc::clone(&self.stats);
         let muted = Arc::clone(&self.muted);
-        let use_f32 = self.config.use_pcm_f32;
+        let vad_enabled = Arc::clone(&self.vad_enabled);
+        let vad_threshold = Arc::clone(&self.vad_threshold);
+        let vad_hangover_ms = Arc::clone(&self.vad_hangover_ms);
+        let codec_kind = self.config.codec;
         let channels = self.config.channels;
         let sample_rate = self.config.sample_rate;
         let start_time = self.start_instant;
 
+        let mut opus_enc = if codec_kind == CodecKind::Opus {
+            Some(OpusFrameEncoder::new(sample_rate, channels)?)
+        } else {
+            None
+        };
+
         let handle = thread::Builder::new()
             .name("sonex-udp-tx".into())
             .spawn(move || {
-                let codec: Box<dyn AudioCodec> = if use_f32 {
+                let pcm_codec: Box<dyn AudioCodec> = if codec_kind == CodecKind::PcmF32 {
                     Box::new(PcmF32Codec)
                 } else {
                     Box::new(PcmI16Codec)
+                };
+                let packet_kind = match codec_kind {
+                    CodecKind::PcmI16 => PacketKind::AudioPcmI16,
+                    CodecKind::PcmF32 => PacketKind::AudioPcmF32,
+                    CodecKind::Opus => PacketKind::AudioOpus,
                 };
                 let mut frame = vec![0.0_f32; samples_per_frame];
                 let mut payload = Vec::with_capacity(samples_per_frame * 4);
@@ -468,6 +524,8 @@ impl SonexEngine {
                 let mut seq: u32 = 0;
                 let mut ping_seq: u32 = 0;
                 let mut last_ping = Instant::now() - Duration::from_secs(1);
+                let mut last_voice = Instant::now() - Duration::from_secs(10);
+                let mut discontinuity_pending = false;
 
                 while running.load(Ordering::Relaxed) {
                     if let Some(peer) = peer_lock.read().ok().and_then(|g| *g) {
@@ -492,24 +550,51 @@ impl SonexEngine {
                         continue;
                     }
 
+                    // Skip on Mute (always active in main stream to save bandwidth).
+                    if muted.load(Ordering::Relaxed) {
+                        discontinuity_pending = true;
+                        continue;
+                    }
+
+                    // Optional VAD + Hangover silence suppression.
+                    if vad_enabled.load(Ordering::Relaxed) {
+                        let threshold = f32::from_bits(vad_threshold.load(Ordering::Relaxed));
+                        let hangover = vad_hangover_ms.load(Ordering::Relaxed) as u128;
+                        let peak = audio::compute_peak(&frame);
+                        if peak >= threshold {
+                            last_voice = Instant::now();
+                        } else if last_voice.elapsed().as_millis() > hangover {
+                            discontinuity_pending = true;
+                            continue;
+                        }
+                    }
+
                     let peer_addr = peer_lock.read().ok().and_then(|g| *g);
                     let Some(peer) = peer_addr else {
                         continue;
                     };
 
-                    if codec.encode_f32(&frame, &mut payload).is_err() {
+                    let enc_ok = if let Some(ref mut enc) = opus_enc {
+                        enc.encode_f32(&frame, &mut payload).is_ok()
+                    } else {
+                        pcm_codec.encode_f32(&frame, &mut payload).is_ok()
+                    };
+                    if !enc_ok {
                         continue;
                     }
+
+                    let pkt_flags = if discontinuity_pending {
+                        discontinuity_pending = false;
+                        flags::DISCONTINUITY
+                    } else {
+                        flags::NONE
+                    };
 
                     let pkt = AudioPacket {
                         header: PacketHeader {
                             version: PACKET_VERSION,
-                            kind: codec.kind(),
-                            flags: if muted.load(Ordering::Relaxed) {
-                                flags::MUTED
-                            } else {
-                                flags::NONE
-                            },
+                            kind: packet_kind,
+                            flags: pkt_flags,
                             channels,
                             sample_rate,
                             sequence: seq,
@@ -686,6 +771,7 @@ impl SonexEngine {
                 let mut resampled = Vec::with_capacity(samples_per_frame * 2);
                 let i16_codec = PcmI16Codec;
                 let f32_codec = PcmF32Codec;
+                let mut opus_dec: Option<OpusFrameDecoder> = None;
                 let mut cur_src_rate = src_rate;
                 let mut cur_src_ch = src_ch;
                 let mut resampler =
@@ -722,7 +808,9 @@ impl SonexEngine {
                             }
 
                             match pkt.header.kind {
-                                PacketKind::AudioPcmI16 | PacketKind::AudioPcmF32 => {
+                                PacketKind::AudioPcmI16
+                                | PacketKind::AudioPcmF32
+                                | PacketKind::AudioOpus => {
                                     jb.push(pkt);
                                 }
                                 PacketKind::Punch => {
@@ -753,9 +841,6 @@ impl SonexEngine {
                                         .store(smoothed.to_bits(), Ordering::Relaxed);
                                 }
                                 PacketKind::KeepAlive => {}
-                                PacketKind::AudioOpus => {
-                                    // Reserved for Stage 2/Opus codec integration.
-                                }
                             }
                         }
                         Err(SonexError::Network(ref e))
@@ -773,6 +858,22 @@ impl SonexEngine {
                             }
                             PacketKind::AudioPcmF32 => {
                                 f32_codec.decode_to_f32(&pkt.payload, &mut decoded)
+                            }
+                            PacketKind::AudioOpus => {
+                                let r = pkt.header.sample_rate;
+                                let c = pkt.header.channels;
+                                let need_new = opus_dec
+                                    .as_ref()
+                                    .map(|d| d.sample_rate() != r || d.channels() != c)
+                                    .unwrap_or(true);
+                                if need_new {
+                                    opus_dec = OpusFrameDecoder::new(r, c).ok();
+                                }
+                                if let Some(ref mut dec) = opus_dec {
+                                    dec.decode_to_f32(&pkt.payload, &mut decoded)
+                                } else {
+                                    Ok(())
+                                }
                             }
                             _ => Ok(()),
                         };

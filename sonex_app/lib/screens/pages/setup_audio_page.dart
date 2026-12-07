@@ -194,6 +194,94 @@ class SetupAudioPage extends StatelessWidget {
                 ),
               ],
             ),
+            const SizedBox(height: 16),
+
+            Text(
+              'Codec & Bandwidth Optimization',
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<AudioCodecMode>(
+                segments: const [
+                  ButtonSegment(
+                    value: AudioCodecMode.pcmI16,
+                    icon: Icon(Icons.waves_outlined, size: 16),
+                    label: Text('PCM (Raw)'),
+                  ),
+                  ButtonSegment(
+                    value: AudioCodecMode.opus,
+                    icon: Icon(Icons.compress_outlined, size: 16),
+                    label: Text('Opus (Low BW)'),
+                  ),
+                ],
+                selected: {state.codecMode},
+                onSelectionChanged:
+                    state.isStreaming
+                        ? null
+                        : (sel) => state.setCodecMode(sel.first),
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.surfaceContainerHighest.withValues(
+                  alpha: 0.4,
+                ),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text('Silence Suppression (VAD)'),
+                    subtitle: Text(
+                      state.vadEnabled
+                          ? 'Skips silence (${state.vadHangoverMs} ms hangover)'
+                          : 'Off — sends continuous audio when unmuted',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    value: state.vadEnabled,
+                    onChanged: (v) => state.setVad(enabled: v),
+                  ),
+                  if (state.vadEnabled) ...[
+                    Row(
+                      children: [
+                        Text(
+                          'Sensitivity',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: state.vadThreshold,
+                            min: 0.002,
+                            max: 0.08,
+                            onChanged: (v) => state.setVad(threshold: v),
+                          ),
+                        ),
+                        Text(
+                          state.vadThreshold.toStringAsFixed(3),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
             const SizedBox(height: 24),
 
             Row(
