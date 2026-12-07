@@ -228,58 +228,63 @@ class SetupAudioPage extends StatelessWidget {
             ),
             const SizedBox(height: 12),
 
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainerHighest.withValues(
-                  alpha: 0.4,
-                ),
-                borderRadius: BorderRadius.circular(10),
+            Material(
+              color: theme.colorScheme.surfaceContainerHighest.withValues(
+                alpha: 0.4,
               ),
-              child: Column(
-                children: [
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    dense: true,
-                    title: const Text('Silence Suppression (VAD)'),
-                    subtitle: Text(
-                      state.vadEnabled
-                          ? 'Skips silence (${state.vadHangoverMs} ms hangover)'
-                          : 'Off — sends continuous audio when unmuted',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  children: [
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text('Silence Suppression (VAD)'),
+                      subtitle: Text(
+                        state.vadEnabled
+                            ? 'Skips silence (${state.vadHangoverMs} ms hangover)'
+                            : 'Off — sends continuous audio when unmuted',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
+                      value: state.vadEnabled,
+                      onChanged: (v) => state.setVad(enabled: v),
                     ),
-                    value: state.vadEnabled,
-                    onChanged: (v) => state.setVad(enabled: v),
-                  ),
-                  if (state.vadEnabled) ...[
-                    Row(
-                      children: [
-                        Text(
-                          'Sensitivity',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
+                    if (state.vadEnabled) ...[
+                      Row(
+                        children: [
+                          Text(
+                            'Sensitivity',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
                           ),
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: state.vadThreshold,
-                            min: 0.002,
-                            max: 0.08,
-                            onChanged: (v) => state.setVad(threshold: v),
+                          Expanded(
+                            child: Slider(
+                              value: state.vadThreshold,
+                              min: 0.002,
+                              max: 0.08,
+                              onChanged: (v) => state.setVad(threshold: v),
+                            ),
                           ),
-                        ),
-                        Text(
-                          state.vadThreshold.toStringAsFixed(3),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                          Text(
+                            state.vadThreshold.toStringAsFixed(3),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
+                        ],
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
             const SizedBox(height: 24),
