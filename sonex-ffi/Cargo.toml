@@ -1,0 +1,12 @@
+[package]
+name = "sonex-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sonex-core = { path = "../sonex-core" }
+tracing.workspace = true
